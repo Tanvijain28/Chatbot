@@ -1,0 +1,114 @@
+mkdir csv_api
+cd csv_api
+
+python -m venv venv
+venv\Scripts\activate
+
+pip install fastapi uvicorn pandas python-multipart
+
+---main.py---
+
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi.responses import FileResponse
+import pandas as pd
+import os
+import uuid
+
+app = FastAPI()
+
+OUTPUT_DIR = "outputs"
+TEMP_DIR = "temp"
+MAX_FILE_SIZE_MB = 50  # Maximum upload size
+CHUNK_SIZE = 50_000   # Rows per chunk
+
+# Required CSV columns (case-insensitive)
+REQUIRED_COLUMNS = {"name", "age", "city"}
+
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+os.makedirs(TEMP_DIR, exist_ok=True)
+
+@app.get("/")
+def root():
+    return {"status": "CSV API is running"}
+
+# Upload & process CSV
+@app.post("/upload-csv")
+async def upload_csv(file: UploadFile = File(...)):
+  # Validate file type
+    if not file.filename.lower().endswith(".csv"):
+        raise HTTPException(status_code=400, detail="Only CSV files are allowed")
+
+    # Stream file to disk safely
+    temp_filename = f"{uuid.uuid4()}_{file.filename}"
+    temp_path = os.path.join(TEMP_DIR, temp_filename)
+
+    size = 0
+    with open(temp_path, "wb") as buffer:
+        while True:
+            chunk = await file.read(1024 * 1024)  # 1MB chunks
+            if not chunk:
+                break
+
+            size += len(chunk)
+            if size > MAX_FILE_SIZE_MB * 1024 * 1024:
+                buffer.close()
+                os.remove(temp_path)
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"File too large. Max {MAX_FILE_SIZE_MB}MB allowed."
+                )
+            buffer.write(chunk)
+
+    # Read header only (column validation)
+    try:
+        header_df = pd.read_csv(temp_path, nrows=0)
+    except Exception:
+        os.remove(temp_path)
+        raise HTTPException(status_code=400, detail="Invalid CSV format")
+
+    csv_columns = {col.strip().lower() for col in header_df.columns}
+    missing_columns = REQUIRED_COLUMNS - csv_columns
+
+    if missing_columns:
+        os.remove(temp_path)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Missing required columns: {', '.join(missing_columns)}"
+        )
+
+    # Process CSV in chunks
+    output_filename = f"{uuid.uuid4()}.csv"
+    output_path = os.path.join(OUTPUT_DIR, output_filename)
+
+    first_chunk = True
+    for df_chunk in pd.read_csv(temp_path, chunksize=CHUNK_SIZE):
+        # Normalize column names
+        df_chunk.columns = [c.strip().lower() for c in df_chunk.columns]
+
+        # Keep only required columns (ordered)
+        df_chunk = df_chunk[list(REQUIRED_COLUMNS)]
+
+        # Write incrementally
+        df_chunk.to_csv(
+            output_path,
+            mode="w" if first_chunk else "a",
+            index=False,
+            header=first_chunk
+        )
+        first_chunk = False
+
+    # Cleanup temp file
+    os.remove(temp_path)
+
+    # Return downloadable file
+    return FileResponse(
+        path=output_path,
+        filename="structured_data.csv",
+        media_type="text/csv"
+    )
+
+--------------------------
+
+uvicorn main:app --reload
+
+http://127.0.0.1:8000/docs
